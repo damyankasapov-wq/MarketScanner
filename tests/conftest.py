@@ -27,3 +27,15 @@ def alpaca_keys(monkeypatch):
     from marketscanner import config
     monkeypatch.setattr(config, "ALPACA_API_KEY_ID", "kid")
     monkeypatch.setattr(config, "ALPACA_API_SECRET_KEY", "secret")
+
+
+@pytest.fixture(autouse=True)
+def _no_yahoo_actions(monkeypatch):
+    """Backtest CLI runs load corporate actions from Yahoo by default: never over the network in tests."""
+    import pandas as pd
+    from marketscanner.data import corporate_actions
+
+    def offline(symbol, start, end):
+        return pd.DataFrame(columns=["Close", "Dividends", "Stock Splits"])
+
+    monkeypatch.setattr(corporate_actions, "fetch_yahoo", offline)

@@ -9,7 +9,9 @@ For each sample time t:
     cash(t)       = initial_cash + realised(t) - invested(t)
 so cash + invested + unrealised == equity at every sample, by construction.
 Marks are each symbol's latest close, carried forward over the night and over
-data holes.
+data holes. With corporate-action `adjustments`, a trade held over an ex-date is
+marked in its entry session's prices (close x level(entry) / level(bar)), the same
+basis as its exit, so a split is not a dip in the curve.
 """
 from __future__ import annotations
 
@@ -19,6 +21,8 @@ import numpy as np
 import pandas as pd
 
 from marketscanner.backtest.engine import AccountConfig, SKIPPED, Trade
+from marketscanner.data.corporate_actions import Adjustments
+from marketscanner.data.sessions import et_day_codes
 
 COLUMNS = ["cash", "invested", "unrealised", "equity"]
 
@@ -63,14 +67,22 @@ def sample_grid(trades: list[Trade], frames: dict[str, pd.DataFrame],
 
 
 def build_equity(trades: list[Trade], frames: dict[str, pd.DataFrame], cfg: AccountConfig,
-                 base_grid: Optional[np.ndarray] = None) -> pd.DataFrame:
-    """`base_grid`: see sample_grid; the result is the same with or without it."""
+                 base_grid: Optional[np.ndarray] = None,
+                 adjustments: Optional[Adjustments] = None) -> pd.DataFrame:
+    """`base_grid`: see sample_grid; the result is the same with or without it. `adjustments`: see find_exits."""
     grid = sample_grid(trades, frames, base_grid)
     n = len(grid)
     if n == 0:
         return pd.DataFrame(columns=COLUMNS, index=pd.DatetimeIndex([], tz="UTC"), dtype="float64")
 
     marks = {s: f["close"].reindex(grid, method="ffill").to_numpy() for s, f in frames.items() if len(f)}
+    # Symbols with an action in the period: the latest close divided by its bar's level, so
+    # level(entry) x mark is the close in any trade's entry-session prices.
+    adjusted = {s for s in marks if adjustments is not None and adjustments.has(s)}
+    for s in adjusted:
+        f = frames[s]
+        per_level = f["close"].to_numpy() / adjustments.levels(s, et_day_codes(f.index))
+        marks[s] = pd.Series(per_level, index=f.index).reindex(grid, method="ffill").to_numpy()
     realised_delta = np.zeros(n + 1)    # realised P&L steps up at each close; cumsum once at the end
     invested = np.zeros(n)
     unreal = np.zeros(n)
@@ -82,6 +94,8 @@ def build_equity(trades: list[Trade], frames: dict[str, pd.DataFrame], cfg: Acco
         if i1 > i0:
             invested[i0:i1] += t.amount
             m = marks[t.symbol][i0:i1]
+            if t.symbol in adjusted:
+                m = m * adjustments.level(t.symbol, t.session_date)
             m = np.where(np.isnan(m), t.entry, m)
             unreal[i0:i1] += t.sign * t.shares * (m - t.entry)
         if t.closed_at is not None:
