@@ -25,6 +25,9 @@ proposal; Flask dashboard on port 8080. Informational only, nothing trades.
   `OrbStrategy.derive` (`marketscanner/backtest/strategy.py`); plain ideas always use 1:1 and no cut-off.
 - Live settings: `REWARD_RATIO` and `CONFIRM_CUTOFF_ET` in `.env` (unset = 1:1, no cut-off), read by
   `orb_session.snapshot` at call time through its `UNSET` defaults; validated in `marketscanner/config.py`.
+- Corporate actions in backtests: `marketscanner/data/corporate_actions.py` (Yahoo splits/dividends,
+  `--corporate-actions all|splits|none`); bars stay raw in Postgres, and the exit walk, marks and equity
+  read later sessions in the entry session's prices. Indicators over past sessions: `Frames.adjustments`.
 - Real-Postgres test for the bars table (opt-in): `MS_TEST_DB=1 pytest tests/integration`.
 
 ## Skill routing

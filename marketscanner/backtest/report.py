@@ -26,7 +26,7 @@ LEDGER_COLUMNS = [
     "id", "symbol", "side", "signal_time_et", "status", "amount", "shares", "entry",
     "take_profit", "stop_loss", "closed_time_et", "exit_price", "exit_kind", "pnl",
     "pnl_pct", "r_multiple", "trading_minutes", "sessions_held", "mark_price",
-    "unrealised", "skip_reason",
+    "unrealised", "skip_reason", "corporate_actions",
 ]
 
 
@@ -57,6 +57,7 @@ def ledger_rows(trades: list[Trade]) -> list[dict]:
             "sessions_held": "" if t.sessions_held is None else t.sessions_held,
             "mark_price": _r(t.mark_price, 4), "unrealised": _r(t.unrealised, 2),
             "skip_reason": t.skip_reason or "",
+            "corporate_actions": t.corporate_actions,
         })
     return rows
 

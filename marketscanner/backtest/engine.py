@@ -12,6 +12,10 @@ Rules (agreed in the design review):
     close and kept out of win rate.
   - Events are processed chronologically; at the same minute closes come before
     opens (they free cash), and opens go in market-list order.
+  - Corporate actions (optional `adjustments`, see data/corporate_actions.py): bars
+    after an ex-date are read in the entry session's prices, so a split or a
+    distribution inside a held trade is not a price move. Exit and mark prices of
+    such trades are in entry-session prices; `Trade.corporate_actions` names them.
 
 Equity is defined by ONE identity:
     equity = initial_cash + sum(realised P&L) + unrealised P&L
@@ -39,6 +43,7 @@ import pytz
 
 from marketscanner import config
 from marketscanner.backtest.strategy import TradeIdea
+from marketscanner.data.corporate_actions import Adjustments
 from marketscanner.data.sessions import et_day_codes, session_start_mask, session_starts
 from marketscanner.strategies.orb_session import ExitHit, walk_exit
 
@@ -81,6 +86,7 @@ class Trade:
     mark_price: Optional[float] = None      # OPEN only: last close of the period
     unrealised: Optional[float] = None
     skip_reason: Optional[str] = None
+    corporate_actions: str = ""             # actions lived through, e.g. "2025-12-05 split 2:1" ('; '-joined)
 
     @property
     def sign(self) -> int:
@@ -96,13 +102,31 @@ EXIT_WINDOWS = (1, 6, 26, 130, 650)
 class _ExitIndex:
     """Per-symbol facts the exit walk needs, computed once per frame instead of once per idea."""
 
-    def __init__(self, frame: pd.DataFrame) -> None:
+    def __init__(self, frame: pd.DataFrame, symbol: str = "", adjustments: Optional[Adjustments] = None) -> None:
         if not frame.index.is_monotonic_increasing:
             raise ValueError("find_exits needs bars sorted by time (load them with load_frames)")
         self.frame = frame
         self.starts, _ = session_starts(frame.index)
         self.days = et_day_codes(frame.index)
         self.first_bar = session_start_mask(frame.index)
+        # Per-bar corporate-action level, or None when the symbol has no action in the
+        # period: then every walk is the raw walk, bit for bit.
+        self.symbol = symbol
+        self.adjustments = adjustments if adjustments is not None and adjustments.has(symbol) else None
+        self.levels = self.adjustments.levels(symbol, self.days) if self.adjustments is not None else None
+
+    def bars(self, start: int, end: int, entry_level: float) -> pd.DataFrame:
+        """frame[start:end] in the entry session's prices: bars after an ex-date divided by level(bar) / level(entry)."""
+        window = self.frame.iloc[start:end]
+        if self.levels is None:
+            return window
+        rel = self.levels[start:end] / entry_level
+        if (rel == 1.0).all():
+            return window
+        out = window.copy()
+        for col in ("open", "high", "low", "close"):
+            out[col] = window[col].to_numpy() / rel
+        return out
 
 
 def _walk_one(ix: _ExitIndex, idea: TradeIdea) -> Optional[ExitHit]:
@@ -128,6 +152,7 @@ def _walk_one(ix: _ExitIndex, idea: TradeIdea) -> Optional[ExitHit]:
     if start >= n:
         return None
     first_is_new = bool(ix.days[start] != np.datetime64(idea.session_date, "D"))
+    entry_level = ix.adjustments.level(ix.symbol, idea.session_date) if ix.adjustments is not None else 1.0
     j = int(np.searchsorted(ix.starts, start, side="right")) - 1
     hit, end = None, start
     windows = iter(EXIT_WINDOWS)
@@ -137,20 +162,25 @@ def _walk_one(ix: _ExitIndex, idea: TradeIdea) -> Optional[ExitHit]:
         mask = ix.first_bar[start:end].copy()
         mask[0] = first_is_new
         hit = walk_exit(
-            frame.iloc[start:end], idea.side, idea.take_profit, idea.stop_loss,
+            ix.bars(start, end, entry_level), idea.side, idea.take_profit, idea.stop_loss,
             gap_fills=True, entry_session=idea.session_date, first_of_session=mask,
         )
     return hit
 
 
-def find_exits(ideas: list[TradeIdea], frames: dict[str, pd.DataFrame]) -> list[Optional[ExitHit]]:
-    """One exit (or None) per idea. Exits do not depend on the account, so this runs once."""
+def find_exits(ideas: list[TradeIdea], frames: dict[str, pd.DataFrame],
+               adjustments: Optional[Adjustments] = None) -> list[Optional[ExitHit]]:
+    """
+    One exit (or None) per idea. Exits do not depend on the account, so this runs once.
+    With `adjustments`, a walk over an ex-date reads later bars in the entry session's
+    prices (the exit price too); without, raw prices as before.
+    """
     index: dict[str, _ExitIndex] = {}
     exits: list[Optional[ExitHit]] = []
     for idea in ideas:
         ix = index.get(idea.symbol)
         if ix is None:
-            ix = index[idea.symbol] = _ExitIndex(frames[idea.symbol])
+            ix = index[idea.symbol] = _ExitIndex(frames[idea.symbol], idea.symbol, adjustments)
         exits.append(_walk_one(ix, idea))
     return exits
 
@@ -191,8 +221,13 @@ def run_engine(
     cfg: AccountConfig,
     market_order: list[str],
     session_index: Optional[dict[str, "_SessionIndex"]] = None,
+    adjustments: Optional[Adjustments] = None,
 ) -> list[Trade]:
-    """`session_index` (from session_indexes(frames)) lets repeated runs on the same frames skip rebuilding it."""
+    """
+    `session_index` (from session_indexes(frames)) lets repeated runs on the same frames skip rebuilding it.
+    `adjustments`: the same ones given to find_exits; marks OPEN trades in entry-session prices and
+    fills Trade.corporate_actions.
+    """
     order = {s: i for i, s in enumerate(market_order)}
     sequence = sorted(range(len(ideas)), key=lambda i: (ideas[i].signal_ts, order.get(ideas[i].symbol, 99), i))
     index = session_index if session_index is not None else session_indexes(frames)
@@ -245,7 +280,17 @@ def run_engine(
         si = index[tr.symbol]
         tr.trading_minutes = si.minutes(tr.opened_at, tr.closed_at)
         tr.sessions_held = si.sessions_between(tr.opened_at, tr.closed_at)
+        last = frames[tr.symbol].index[-1] if tr.status == OPEN else None
+        if adjustments is not None and adjustments.has(tr.symbol):
+            upto = pd.Timestamp(tr.closed_at if tr.closed_at is not None else last).tz_convert(_ET).date()
+            crossed = adjustments.between(tr.symbol, tr.session_date, upto)
+            tr.corporate_actions = "; ".join(f"{a.ex_date} {a.detail}" for a in crossed)
         if tr.status == OPEN:
-            tr.mark_price = float(frames[tr.symbol]["close"].iloc[-1])
+            mark = float(frames[tr.symbol]["close"].iloc[-1])
+            if adjustments is not None and adjustments.has(tr.symbol):
+                last_day = pd.Timestamp(last).tz_convert(_ET).date()
+                # Same operation order as build_equity's marks, so the curve ends on these numbers.
+                mark = mark / adjustments.level(tr.symbol, last_day) * adjustments.level(tr.symbol, tr.session_date)
+            tr.mark_price = mark
             tr.unrealised = pnl_for(tr.side, tr.shares, tr.entry, tr.mark_price)
     return trades

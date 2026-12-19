@@ -21,18 +21,6 @@ P2 when P0/P1 are clear, P3 nice to have, P4 someday.
 
 Scope accepted for the strategy checker (from /plan-eng-review, 2026-11-16): layers 0 (bars archive in Postgres), 1 (core engine) and 2 (HTML report + trade gallery). Design: `~/.gstack/projects/damyankasapov-wq-MarketScanner/damya-fix-six-dependency-design-20261115-230829.md`.
 
-### Splits and dividends in multi-day holds
-
-**What:** Stop raw-price gaps from splits and dividends distorting trades held across sessions.
-
-**Why:** The archive stores raw prices (Alpaca `adjustment=raw`, yfinance `auto_adjust=False`), and the engine follows trades across sessions with gap fills. A hold across a split gaps to a fake stop (e.g. `--markets AAPL --from 2020-08-01` over the 4:1 split), and ex-dividend gaps on SPY/QQQ hurt overnight longs without crediting the dividend.
-
-**Context:** Found by the /ship adversarial review on 2026-11-17. The Alpaca backfill makes 10-year runs possible, so this matters more now. Options: restrict `--markets` to `config.MARKETS`, warn or refuse when a split falls inside the period, or apply an adjustment factor across session boundaries in `walk_exit`.
-
-**Effort:** M
-**Priority:** P2
-**Depends on:** None
-
 ### Fees, slippage and borrow-cost model (layer 4)
 
 **What:** Per-trade commission, slippage in basis points on both sides, daily borrow fee for shorts, plus a `conservative` preset with costs doubled.
@@ -151,6 +139,19 @@ From /qa on historical data, 2026-11-15.
 **Depends on:** a second strategy
 
 ## Completed
+
+### Splits and dividends in multi-day holds
+
+**What:** Stop raw-price gaps from splits and dividends distorting trades held across sessions.
+
+**Why:** The archive stores raw prices (Alpaca `adjustment=raw`, yfinance `auto_adjust=False`), and the engine follows trades across sessions with gap fills. XLE's 2-for-1 split on 2025-12-05 (92.24 to 46.03 overnight) turned a BUY held from 2025-12-04 into a -69.65R GAP_SL; XLF's XLRE spin-off on 2016-09-19 (23.64 to 19.35) read as an -18% gap. Ex-dividend gaps hurt overnight longs without crediting the dividend.
+
+**Context:** `marketscanner/data/corporate_actions.py`: a price factor per (symbol, ex-date) from Yahoo's split and dividend history (yfinance, one request per symbol per run). Alpaca's corporate-actions feed and its `adjustment=all|spin-off` bars do not have the XLRE spin-off; Yahoo records it as a 1.231 split. The exit walk (`engine._ExitIndex.bars`), the OPEN marks and the equity curve read bars after an ex-date in the entry session's prices; symbols without an action take the old raw path bit for bit, and live `walk_exit` is unchanged. `--corporate-actions all|splits|none` (default all; dividends count as factors, so longs keep them and shorts pay them). The report's CORPORATE ACTIONS block lists the method, every split, the trades held over an action (ledger column `corporate_actions`) and any overnight move over 15% inside a held trade that no action explains. `Frames.adjustments.adjust_closes` serves indicators over past sessions (e.g. the trend filter's mean of closes). Not done: the actions are fetched each run, not stored in Postgres, so a run without network is unadjusted (and says so).
+
+**Effort:** M
+**Priority:** P2
+**Depends on:** None
+**Completed:** 2026-12-17 (next release)
 
 ### Settings sweep with overfitting guards (layer 3)
 

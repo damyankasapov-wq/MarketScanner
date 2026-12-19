@@ -245,7 +245,7 @@ def run_sweep(
     for c, r in sorted({(v.candle_minutes, v.reward_ratio) for v in variants}):
         say(f"exits for {c}-min candle, reward {r:g}")
         derived = [strategy_cls.derive(i, OrbSettings(c, r)) for i in plain[c].ideas]
-        exits[(c, r)] = find_exits(derived, frames)
+        exits[(c, r)] = find_exits(derived, frames, loaded.adjustments)
 
     sidx = session_indexes(frames)
     base_grid = frame_grid_ns(frames)
@@ -275,8 +275,8 @@ def run_sweep(
         r_oos = {(i.symbol, i.session_date): r for i, r, f in zip(ideas, rs, in_is) if r is not None and not f}
         r_maps[v] = (r_is, r_oos)
         say(f"account for {v.short()}")
-        trades = run_engine(ideas, hits, frames, cfg, symbols, session_index=sidx)
-        equity = build_equity(trades, frames, cfg, base_grid=base_grid)
+        trades = run_engine(ideas, hits, frames, cfg, symbols, session_index=sidx, adjustments=loaded.adjustments)
+        equity = build_equity(trades, frames, cfg, base_grid=base_grid, adjustments=loaded.adjustments)
         row.summary = summarize(trades, equity, cfg, strategy_cls.name, start, end, symbols)
         rows.append(row)
 

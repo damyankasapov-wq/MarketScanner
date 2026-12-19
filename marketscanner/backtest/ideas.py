@@ -19,6 +19,7 @@ import pandas as pd
 from marketscanner.backtest.strategy import BacktestStrategy, TradeIdea
 from marketscanner.data.backfill import weekdays
 from marketscanner.data.bar_store import BarStore
+from marketscanner.data.corporate_actions import NO_ADJUSTMENTS, Adjustments
 from marketscanner.data.sessions import sort_bars, split_by_et_date
 from marketscanner.strategies.orb_session import orb_end_utc, session_open_utc
 
@@ -45,9 +46,15 @@ class IdeasResult:
 
 @dataclass
 class Frames:
-    """Each symbol's bars for the period, loaded once, plus the same bars cut into sessions."""
+    """
+    Each symbol's bars for the period, loaded once, plus the same bars cut into sessions.
+    The bars are raw prices; `adjustments` holds the period's corporate actions (none by
+    default) for anything that reads prices across sessions: the exit walk, the marks, and
+    indicators over past sessions (Adjustments.adjust_closes).
+    """
     frames: dict[str, pd.DataFrame] = field(default_factory=dict)
     sessions: dict[str, dict[date, pd.DataFrame]] = field(default_factory=dict)
+    adjustments: Adjustments = field(default_factory=lambda: NO_ADJUSTMENTS)
 
 
 def split_sessions(df: pd.DataFrame) -> dict[date, pd.DataFrame]:

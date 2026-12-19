@@ -12,6 +12,7 @@ from datetime import date
 from itertools import groupby
 from typing import Optional
 
+import numpy as np
 import pandas as pd
 
 from marketscanner.backtest.engine import AccountConfig, LOSS, OPEN, SKIPPED, Trade, WIN
@@ -19,6 +20,8 @@ from marketscanner.backtest.equity import max_drawdown
 from marketscanner.backtest.ideas import SessionInfo
 from marketscanner.data import market_calendar
 from marketscanner.data.backfill import BackfillReport
+from marketscanner.data.corporate_actions import Adjustments
+from marketscanner.data.sessions import et_day_codes, session_start_mask
 
 MIN_TRUSTWORTHY_TRADES = 100
 
@@ -27,6 +30,7 @@ MIN_TRUSTWORTHY_TRADES = 100
 class Coverage:
     sessions: list[SessionInfo] = field(default_factory=list)
     backfill: Optional[BackfillReport] = None
+    corporate_actions: list[str] = field(default_factory=list)   # how splits/dividends were handled
 
 
 @dataclass
@@ -179,6 +183,60 @@ def _session_runs(days: list[date]) -> list[list[date]]:
     return runs
 
 
+# An overnight move this large inside a held trade, after adjustment, is reported: on an
+# ETF it is almost always a corporate action the source did not record.
+GAP_WARN = 0.15
+
+
+def unexplained_gaps(trades: list[Trade], frames: dict[str, pd.DataFrame],
+                     adjustments: Optional[Adjustments] = None,
+                     threshold: float = GAP_WARN) -> list[tuple[str, date, float, list[int]]]:
+    """
+    (symbol, session date, move, ids of trades held over it) for each session open
+    that moved more than `threshold` from the previous close, in adjusted prices,
+    while a trade was held over it. Sorted by symbol and date.
+    """
+    held: dict[str, list[Trade]] = {}
+    for t in trades:
+        if t.status != SKIPPED and t.opened_at is not None:
+            held.setdefault(t.symbol, []).append(t)
+    out = []
+    for sym, ts in sorted(held.items()):
+        f = frames.get(sym)
+        if f is None or len(f) < 2:
+            continue
+        days = et_day_codes(f.index)
+        starts = np.flatnonzero(session_start_mask(f.index))
+        starts = starts[starts > 0]
+        lv = adjustments.levels(sym, days) if adjustments is not None else np.ones(len(f))
+        opens, closes = f["open"].to_numpy(), f["close"].to_numpy()
+        moves = (opens[starts] / lv[starts]) / (closes[starts - 1] / lv[starts - 1]) - 1.0
+        last_day = days[-1]
+        for i, mv in zip(starts[np.abs(moves) > threshold], moves[np.abs(moves) > threshold]):
+            d = days[i]
+            ids = [t.id for t in ts
+                   if np.datetime64(t.session_date, "D") < d <=
+                   (et_day_codes(pd.DatetimeIndex([t.closed_at]))[0] if t.closed_at is not None else last_day)]
+            if ids:
+                out.append((sym, pd.Timestamp(d).date(), float(mv), ids))
+    return out
+
+
+def corporate_action_lines(adjustments: Optional[Adjustments], trades: list[Trade],
+                           frames: dict[str, pd.DataFrame]) -> list[str]:
+    """The report's CORPORATE ACTIONS block: method, actions, trades held over one, suspicious gaps."""
+    adj = adjustments if adjustments is not None else Adjustments(mode="none")
+    lines = adj.describe()
+    crossed = [t for t in trades if t.corporate_actions]
+    if crossed:
+        lines.append(f"Trades held over an action: {len(crossed)} (ids {', '.join(str(t.id) for t in crossed[:20])}"
+                     f"{', ...' if len(crossed) > 20 else ''}; ledger column corporate_actions)")
+    for sym, d, mv, ids in unexplained_gaps(trades, frames, adj):
+        lines.append(f"! {sym} {d}: overnight move {mv * 100:+.1f}% inside trade(s) {', '.join(map(str, ids))} "
+                     "that no adjusted action explains: a real move, or a split or distribution not adjusted for?")
+    return lines
+
+
 def format_coverage(cov: Coverage) -> str:
     lines = ["DATA COVERAGE"]
     by: dict[str, list[SessionInfo]] = {}
@@ -212,6 +270,8 @@ def format_coverage(cov: Coverage) -> str:
             lines.append(f"    unavailable {sym} {_span(days)}: {why}")
         for sym, d, n in sorted(bf.incomplete):
             lines.append(f"    incomplete {sym} {d}: only {n} bars from the vendor")
+    if cov.corporate_actions:
+        lines += ["", "CORPORATE ACTIONS"] + [f"  {line}" for line in cov.corporate_actions]
     return "\n".join(lines)
 
 
